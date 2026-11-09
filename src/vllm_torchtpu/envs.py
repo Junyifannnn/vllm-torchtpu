@@ -69,6 +69,9 @@ if TYPE_CHECKING:
     TPU_PCP_SHARDING_PLAN: str = "headtail"
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
+    TPU_PCP_MLA_PREFETCH_CHUNKS: int = 0
+    TPU_PCP_MLA_PREFETCH_NEXT: bool = False
+    TPU_PCP_MLA_INCR_WS_PAGES: int = 0
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
@@ -923,6 +926,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
     # PCP manager: context tokens gathered per all-gather chunk.
     "TPU_PCP_KV_CHUNK_TOKENS": env_int("TPU_PCP_KV_CHUNK_TOKENS", 65536),
+    # PCP manager perf probe (results are wrong: this step's new rows are not in
+    # the workspace): > 0 gathers that many MLA workspace chunks with static
+    # shapes, before the layer's KV write, so the all-gathers can be scheduled
+    # ahead of the layer. 0 is off.
+    "TPU_PCP_MLA_PREFETCH_CHUNKS": env_int("TPU_PCP_MLA_PREFETCH_CHUNKS", 0),
+    # With TPU_PCP_MLA_PREFETCH_CHUNKS: each layer gathers the next layer's
+    # workspace instead of its own (the first layer gathers both), so the
+    # gather can overlap the rest of the layer, MoE included.
+    "TPU_PCP_MLA_PREFETCH_NEXT": env_bool("TPU_PCP_MLA_PREFETCH_NEXT", False),
+    # Perf probe (wrong output): the PCP prefill gathers only this many pages
+    # per rank, as if an incremental workspace already held the older rows.
+    "TPU_PCP_MLA_INCR_WS_PAGES": env_int("TPU_PCP_MLA_INCR_WS_PAGES", 0),
     # QK pair-blocked pooled GDN conv layout: full-width states interleave
     # Q and K row-pairs per tap so a TP-rank shard's first conv token maps
     # to one whole destination pool token (2 contiguous transfer spans per

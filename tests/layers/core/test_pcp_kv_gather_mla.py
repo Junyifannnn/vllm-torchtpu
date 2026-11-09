@@ -423,6 +423,7 @@ def test_pcp_prefill_matches_numpy(monkeypatch, scenario, pcp, layout):
 IDX_HEADS = 8
 IDX_DIM = 128
 IDX_WIDTH = 256  # fp8 K + one UE8M0 scale byte, lane-padded
+IDX_RECORD = IDX_DIM + 1  # the unpadded record the indexer hands the writer
 IDX_TOPK = 64
 # Workspace buckets (context tokens) for the top-k `lax.switch`: 4 and 8
 # virtual pages here, plus the full 32-page workspace.
@@ -538,11 +539,11 @@ def test_pcp_indexer_topk_matches_numpy(monkeypatch, scenario, pcp):
         plan0, local_padded = st.plan0, st.local_padded
         k_rows, q_rows, w_rows = [], [], []
         for p in range(pcp):
-            k = np.zeros((local_padded, IDX_WIDTH), np.uint8)
+            k = np.zeros((local_padded, IDX_RECORD), np.uint8)
             for i in range(local_padded):
                 tok = st.row_tokens[p * local_padded + i]
                 if tok is not None:
-                    k[i] = packed[tok[0]][0][tok[1]]
+                    k[i] = packed[tok[0]][0][tok[1], :IDX_RECORD]
             k_rows.append(k)
             q_rows.append(_fp8(rng, (local_padded, IDX_HEADS, IDX_DIM)))
             w_rows.append(

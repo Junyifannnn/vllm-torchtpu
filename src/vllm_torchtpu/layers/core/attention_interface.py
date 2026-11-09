@@ -1772,6 +1772,183 @@ def sparse_mla_pcp_write_split(
     )
 
 
+def _pcp_attend_workspace(
+    ws_nope: jax.Array,
+    ws_rope: jax.Array,
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    ws_idx: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    sm_scale: float | None,
+    k_scale: float,
+    cache_layout: str,
+) -> jax.Array:
+    """Sparse MLA of the local queries over a gathered PCP workspace."""
+    lkv_dim = ql_nope.shape[-1]
+    q = jnp.concatenate([ql_nope, q_pe], axis=-1)
+    output = sparse_mla_kernel.sparse_ragged_paged_attention(
+        q,
+        ws_nope,
+        ws_rope,
+        ws_idx,
+        None,
+        query_start_loc,
+        request_distribution,
+        sm_scale=sm_scale or 1.0,
+        k_scale=k_scale,
+        cache_layout=cache_layout,
+    )
+    # Drop the rope tail: only the nope part is the MLA value.
+    return output[..., :lkv_dim].astype(ql_nope.dtype)
+
+
+def sparse_mla_pcp_prefetch_workspace(
+    kv_cache_nope: jax.Array,
+    kv_cache_rope: jax.Array,
+    split_block_tables: jax.Array,
+    ws_req: jax.Array,
+    ws_vpage: jax.Array,
+    mesh: Mesh,
+    nope_spec: SparseMLAKVCacheSpec,
+    *,
+    num_chunks: int,
+    chunk_pages: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+) -> tuple[jax.Array, jax.Array]:
+    """PCP manager perf probe (`TPU_PCP_MLA_PREFETCH_CHUNKS`): gather the
+    first `num_chunks` workspace chunks with static shapes, no cond or loop,
+    so the all-gathers can be scheduled ahead of the layer.
+
+    Reads the cache before this step's write, so this step's new rows are
+    missing: the attention result is wrong. Measures overlap only.
+
+    Returns the chunked `(ws_nope, ws_rope)` of `sparse_mla_attention_pcp_prefill`.
+    """
+    from vllm_torchtpu.kernels.mla import pcp_workspace as ws
+
+    sharded = P(dcp_axis_name)
+    replicated = P()
+
+    def _local(nope, rope, split_block_tables_, ws_req_, ws_vpage_):
+        pages = ws.workspace_pages(
+            split_block_tables_,
+            split_block_tables_.shape[0],
+            ws_req_,
+            ws_vpage_,
+            nope_spec.num_pages,
+        )
+        n = min(num_chunks, ws_req_.shape[0] // chunk_pages)
+
+        def gather(cache):
+            chunks = [
+                ws.gather_workspace(
+                    cache,
+                    pages[c * chunk_pages : (c + 1) * chunk_pages],
+                    axis_name=dcp_axis_name,
+                )
+                for c in range(n)
+            ]
+            return jnp.concatenate([g.reshape(-1, *g.shape[2:]) for g in chunks])
+
+        return gather(nope), gather(rope)
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=(sharded, sharded, replicated, replicated, replicated),
+            out_specs=(sharded, sharded),
+            check_rep=False,
+        )
+    )(kv_cache_nope, kv_cache_rope, split_block_tables, ws_req, ws_vpage)
+
+
+def sparse_mla_attention_pcp_prefill_ws(
+    ws_nope: jax.Array,
+    ws_rope: jax.Array,
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+    ws_page_offset: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    num_split_reqs: jax.Array,
+    mesh: Mesh,
+    nope_spec: SparseMLAKVCacheSpec,
+    rope_spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    dcp_size: int,
+    interleave_size: int,
+    chunk_pages: int,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+) -> jax.Array:
+    """`sparse_mla_attention_pcp_prefill` over a workspace gathered by
+    `sparse_mla_pcp_prefetch_workspace`."""
+    from vllm_torchtpu.kernels.mla import pcp_workspace as ws
+
+    cache_layout = nope_spec.layout.value
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    sharded = P(dcp_axis_name)
+    replicated = P()
+
+    def _local(ws_nope, ws_rope, ql_nope, q_pe, topk_idx, ws_page_offset_, qsl_, rd_, num_split_):
+        num_tokens, num_heads, lkv_dim = ql_nope.shape
+
+        def run(bufs):
+            coords = ws.topk_workspace_coords(
+                topk_idx,
+                qsl_,
+                ws_page_offset_,
+                page_size=nope_spec.page_size,
+                dcp_size=dcp_size,
+                interleave=interleave_size,
+            )
+            ws_idx = ws.remap_topk_chunked(
+                coords,
+                chunk_pages=chunk_pages,
+                page_size=nope_spec.page_size,
+                dcp_size=dcp_size,
+            )
+            return _pcp_attend_workspace(
+                *bufs,
+                ql_nope,
+                q_pe,
+                ws_idx,
+                qsl_,
+                rd_,
+                sm_scale=sm_scale,
+                k_scale=dequant_scale,
+                cache_layout=cache_layout,
+            )
+
+        def skip(bufs):
+            del bufs
+            return jnp.zeros((num_tokens, num_heads, lkv_dim), ql_nope.dtype)
+
+        return jax.lax.cond(num_split_[0] > 0, run, skip, (ws_nope, ws_rope))
+
+    in_specs = (sharded,) * 8 + (replicated,)
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=sharded, check_rep=False
+        )
+    )(
+        ws_nope,
+        ws_rope,
+        ql_nope,
+        q_pe,
+        topk_indices,
+        ws_page_offset,
+        query_start_loc,
+        request_distribution,
+        num_split_reqs,
+    )
+
+
 def sparse_mla_attention_pcp_prefill(
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
@@ -1903,23 +2080,37 @@ def sparse_mla_attention_pcp_prefill(
                 jnp.zeros((ws_rows, *nope.shape[1:]), nope.dtype),
                 jnp.zeros((ws_rows, *rope.shape[1:]), rope.dtype),
             )
-            ws_nope, ws_rope = jax.lax.fori_loop(0, num_chunks, gather_body, init)
+            incr_pages = envs.TPU_PCP_MLA_INCR_WS_PAGES
+            if incr_pages > 0:
+                # Perf probe: gather only the newest pages (wrong output).
+                new_pages = pages[:incr_pages]
+                # Always 0; keeps `ws_used_pages` an operand (jit drops unused).
+                at = jnp.minimum(num_chunks, 0)
+                g_nope = ws.gather_workspace(nope, new_pages, axis_name=dcp_axis_name)
+                g_rope = ws.gather_workspace(rope, new_pages, axis_name=dcp_axis_name)
+                ws_nope = jax.lax.dynamic_update_slice_in_dim(
+                    init[0], g_nope.reshape(-1, *g_nope.shape[2:]), at, axis=0
+                )
+                ws_rope = jax.lax.dynamic_update_slice_in_dim(
+                    init[1], g_rope.reshape(-1, *g_rope.shape[2:]), at, axis=0
+                )
+            else:
+                ws_nope, ws_rope = jax.lax.fori_loop(
+                    0, num_chunks, gather_body, init
+                )
 
-            q = jnp.concatenate([ql_nope, q_pe], axis=-1)
-            output = sparse_mla_kernel.sparse_ragged_paged_attention(
-                q,
+            return _pcp_attend_workspace(
                 ws_nope,
                 ws_rope,
+                ql_nope,
+                q_pe,
                 ws_idx,
-                None,
                 qsl_,
                 rd_,
-                sm_scale=sm_scale or 1.0,
+                sm_scale=sm_scale,
                 k_scale=dequant_scale,
                 cache_layout=cache_layout,
             )
-            # Drop the rope tail: only the nope part is the MLA value.
-            return output[..., :lkv_dim].astype(ql_nope.dtype)
 
         def skip(caches):
             del caches

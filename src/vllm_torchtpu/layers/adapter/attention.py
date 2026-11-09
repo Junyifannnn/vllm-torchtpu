@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import inspect
 import math
+import re
 import weakref
 from collections.abc import Callable
 from typing import Any, ClassVar, cast
@@ -148,6 +149,15 @@ def _keep_input_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
 _keep_input = pallas.jax_op("pallas::keep_input", _keep_input_fn)
 _keep_input.register_fake(_keep_input_fake)
+
+
+def _pcp_after_fn(x: jax.Array, dep: jax.Array) -> jax.Array:
+    """`x`, ordered after `dep`: an edge for the scheduler, with no data."""
+    return jax.lax.optimization_barrier((x, dep))[0]
+
+
+_pcp_after = pallas.jax_op("pallas::pcp_after", _pcp_after_fn)
+_pcp_after.register_fake(_keep_input_fake)
 
 
 def _retain_buffers(out: torch.Tensor, *buffers: torch.Tensor | None) -> torch.Tensor:
@@ -2034,6 +2044,28 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
         return PallasMLAttentionBackend.get_min_page_size(vllm_config)
 
 
+# TPU_PCP_MLA_PREFETCH_NEXT perf probe: the workspace a layer gathered for the
+# next one, by layer name; the next layer pops it in the same forward.
+_PCP_PREFETCHED: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _prefetch_next_layer(layer_name: str, split_tables: torch.Tensor, pcp: Any) -> None:
+    from vllm.forward_context import get_forward_context
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+
+    m = re.search(r"layers\.(\d+)\.", layer_name)
+    if m is None:
+        return
+    nxt = f"{layer_name[: m.start(1)]}{int(m.group(1)) + 1}{layer_name[m.end(1) :]}"
+    if nxt not in get_forward_context().no_compile_layers:
+        return
+    _, nxt_layer, nxt_cache, _ = get_attention_context(nxt)
+    ops = getattr(nxt_layer, "pcp_prefetch_ops", None)
+    if ops is None or not isinstance(nxt_cache, (tuple, list)):
+        return
+    _PCP_PREFETCHED[nxt] = ops[0](nxt_cache, split_tables, pcp.ws_req, pcp.ws_vpage)
+
+
 class PallasMLAttentionBackendImpl(MLAAttentionImpl):
     def __init__(
         self,
@@ -2981,6 +3013,122 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return pcp_prefill_impl
 
+    def _build_pcp_prefetch_ops(self, layer: Any):
+        """`TPU_PCP_MLA_PREFETCH_CHUNKS` perf probe: the static workspace
+        gather and the attention over it; see
+        `sparse_mla_pcp_prefetch_workspace`."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_attention_pcp_prefill_ws,
+            sparse_mla_pcp_prefetch_workspace,
+        )
+
+        mesh = self._dcp_mesh
+        assert mesh is not None
+        dcp_size = self.dcp_size
+        interleave_size = self.dcp_interleave_size
+        num_chunks = envs.TPU_PCP_MLA_PREFETCH_CHUNKS
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+
+        def chunk_pages() -> int:
+            return pcp_chunk_pages(layer.mla_kv_spec[0].page_size, dcp_size)
+
+        def prefetch_core(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            split_block_tables: jax.Array,
+            ws_req: jax.Array,
+            ws_vpage: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return sparse_mla_pcp_prefetch_workspace(
+                kv_cache_nope,
+                kv_cache_rope,
+                split_block_tables,
+                ws_req,
+                ws_vpage,
+                mesh,
+                layer.mla_kv_spec[0],
+                num_chunks=num_chunks,
+                chunk_pages=chunk_pages(),
+            )
+
+        def attend_core(
+            ws_nope: jax.Array,
+            ws_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            topk_indices: jax.Array,
+            ws_page_offset: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            num_split_reqs: jax.Array,
+        ) -> jax.Array:
+            nope_spec, rope_spec = layer.mla_kv_spec
+            return sparse_mla_attention_pcp_prefill_ws(
+                ws_nope,
+                ws_rope,
+                ql_nope,
+                q_pe,
+                topk_indices,
+                ws_page_offset,
+                query_start_loc,
+                request_distribution,
+                num_split_reqs,
+                mesh,
+                nope_spec,
+                rope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                chunk_pages=chunk_pages(),
+            )
+
+        sharded = P(DCP_AXIS_NAME)
+        replicated = P()
+        name = layer.layer_name.replace(".", "_")
+        prefetch_op = pcp_streaming_jax_op(
+            f"pallas::pcp_prefetch_ws_{name}",
+            prefetch_core,
+            donate_argnums=None,
+            mesh=mesh,
+            input_partition_specs=(sharded, sharded, replicated, replicated, replicated),
+            output_partition_specs=(sharded, sharded),
+        )
+
+        def _prefetch_fake(kv_cache_nope, kv_cache_rope, split_block_tables, ws_req, ws_vpage):
+            cp = chunk_pages()
+            n = min(num_chunks, ws_req.shape[0] // cp)
+            pages = dcp_size * n * dcp_size * cp
+            return (
+                kv_cache_nope.new_empty((pages, *kv_cache_nope.shape[1:])),
+                kv_cache_rope.new_empty((pages, *kv_cache_rope.shape[1:])),
+            )
+
+        prefetch_op.register_fake(_prefetch_fake)
+        attend_op = pcp_streaming_jax_op(
+            f"pallas::pcp_prefill_ws_mla_{name}",
+            attend_core,
+            donate_argnums=None,
+            mesh=mesh,
+            input_partition_specs=(sharded,) * 8 + (replicated,),
+            output_partition_specs=(sharded,),
+        )
+
+        def _attend_fake(ws_nope, ws_rope, ql_nope, *rest, **kwargs):
+            del ws_nope, ws_rope, rest, kwargs
+            return torch.empty_like(ql_nope)
+
+        attend_op.register_fake(_attend_fake)
+
+        def prefetch_impl(
+            kv_cache: tuple[torch.Tensor, torch.Tensor], *args: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return prefetch_op(*kv_cache, *args)
+
+        return prefetch_impl, attend_op
+
     def _forward_pcp_kv_gather(
         self,
         layer: Any,
@@ -3004,13 +3152,29 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         )
         pcp = md.pcp_metadata
         assert pcp is not None
+        prefetch = getattr(layer, "pcp_prefetch_ops", None)
+        split_tables = pcp.split_block_tables.view(pcp.split_seq_lens.shape[0], -1)
+        ws_bufs = None
+        if prefetch is not None:
+            # Perf probe: reads the cache before this step's write.
+            ws_bufs = _PCP_PREFETCHED.pop(layer.layer_name, None)
+            if ws_bufs is None:
+                ws_bufs = prefetch[0](kv_cache, split_tables, pcp.ws_req, pcp.ws_vpage)
+            if envs.TPU_PCP_MLA_PREFETCH_NEXT:
+                _prefetch_next_layer(layer.layer_name, split_tables, pcp)
+        write_kv, write_pe = kv_c_normed, k_pe
+        if ws_bufs is not None:
+            # The prefetch read the cache before this write: order the write
+            # after it, or XLA copies the whole cache to keep the old one.
+            write_kv = _pcp_after(kv_c_normed, ws_bufs[0][:1])
+            write_pe = _pcp_after(k_pe, ws_bufs[1][:1])
         # All cache writes precede all cache reads, so XLA never copies the
         # cache: split rows, then the decode op (writes, then reads), then the
         # read-only split prefill op.
         layer.pcp_write_split_op(
             kv_cache,
-            kv_c_normed,
-            k_pe,
+            write_kv,
+            write_pe,
             pcp.hidden_restore_idx,
             pcp.split_seq_lens,
             pcp.split_block_tables,
@@ -3030,20 +3194,32 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         )
         decode_out = merge_lse_partials_scatter_heads(partial, lse)
 
-        prefill_out = layer.pcp_prefill_op(
-            kv_cache,
-            ql_nope,
-            q_pe,
-            topk_indices,
-            pcp.split_block_tables.view(pcp.split_seq_lens.shape[0], -1),
-            pcp.ws_req,
-            pcp.ws_vpage,
-            pcp.ws_page_offset,
-            md.query_start_loc,
-            md.request_distribution,
-            pcp.num_split_reqs,
-            pcp.ws_used_pages,
-        )
+        if ws_bufs is not None:
+            prefill_out = prefetch[1](
+                *ws_bufs,
+                ql_nope,
+                q_pe,
+                topk_indices,
+                pcp.ws_page_offset,
+                md.query_start_loc,
+                md.request_distribution,
+                pcp.num_split_reqs,
+            )
+        else:
+            prefill_out = layer.pcp_prefill_op(
+                kv_cache,
+                ql_nope,
+                q_pe,
+                topk_indices,
+                split_tables,
+                pcp.ws_req,
+                pcp.ws_vpage,
+                pcp.ws_page_offset,
+                md.query_start_loc,
+                md.request_distribution,
+                pcp.num_split_reqs,
+                pcp.ws_used_pages,
+            )
         return kvg.merge_decode_rows(prefill_out, decode_out, md)
 
     def forward(

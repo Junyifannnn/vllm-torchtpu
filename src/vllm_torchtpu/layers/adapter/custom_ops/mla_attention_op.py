@@ -451,6 +451,48 @@ def _scatter_indexer_k_rows(
     return cache_kv.at[page, slot // kv_packing, slot % kv_packing].set(k_packed)
 
 
+def _write_indexer_k_rows(
+    cache_kv: jax.Array,
+    k_packed: jax.Array,
+    seq_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    rank: jax.Array,
+    *,
+    cp_size: int,
+    interleave_size: int,
+    writer: str,
+    kv_layout: KVLayout,
+    compact: bool,
+) -> jax.Array:
+    """Write the indexer K rows this rank owns (inside a DCP `shard_map`)
+    with `writer`: the Pallas row writer, or the XLA scatter, which on a
+    tiled cache relayouts the whole cache on every call."""
+    if writer == "pallas":
+        return coalesced_kv_append_dcp(
+            cache_kv,
+            k_packed,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            rank,
+            dcp_size=cp_size,
+            interleave_size=interleave_size,
+            kv_layout=kv_layout,
+            compact=compact,
+        )
+    return _scatter_indexer_k_rows(
+        cache_kv,
+        k_packed,
+        seq_lens,
+        page_indices,
+        cu_q_lens,
+        rank,
+        cp_size=cp_size,
+        interleave_size=interleave_size,
+    )
+
+
 def _cp_scatter_indexer_k(
     cache_kv: jax.Array,
     k_packed: jax.Array,
@@ -495,20 +537,7 @@ def _cp_scatter_indexer_k(
 
     def _local(cache_kv, k_packed, seq_lens, page_indices, cu_q_lens, *rank_arg):
         rank = rank_arg[0][0] if rank_arg else cp_rank_as_data(axis_name, cp_size)
-        if writer == "pallas":
-            return coalesced_kv_append_dcp(
-                cache_kv,
-                k_packed,
-                seq_lens,
-                page_indices,
-                cu_q_lens,
-                rank,
-                dcp_size=cp_size,
-                interleave_size=interleave_size,
-                kv_layout=kv_layout,
-                compact=compact,
-            )
-        return _scatter_indexer_k_rows(
+        return _write_indexer_k_rows(
             cache_kv,
             k_packed,
             seq_lens,
@@ -517,6 +546,9 @@ def _cp_scatter_indexer_k(
             rank,
             cp_size=cp_size,
             interleave_size=interleave_size,
+            writer=writer,
+            kv_layout=kv_layout,
+            compact=compact,
         )
 
     replicated = jax.sharding.PartitionSpec()
@@ -666,7 +698,8 @@ def pcp_prefill_topk(
                 axis_name=DCP_AXIS_NAME,
                 pcp_size=pcp_size,
             )
-            cache_kv = _scatter_indexer_k_rows(
+            writer, kv_layout = _resolve_indexer_kv_cache_mode(cache_kv, k_split)
+            cache_kv = _write_indexer_k_rows(
                 cache_kv,
                 k_split,
                 split_seq_lens,
@@ -675,6 +708,9 @@ def pcp_prefill_topk(
                 rank,
                 cp_size=dcp_size,
                 interleave_size=interleave_size,
+                writer=writer,
+                kv_layout=kv_layout,
+                compact=envs.TPU_INDEXER_K_WRITE_COMPACT,
             )
             pages = ws.workspace_pages(
                 split_page_indices,
@@ -2287,9 +2323,12 @@ class VllmTPUMLAAttention(MLAAttention):
 
         self.pcp_write_split_op = None
         self.pcp_prefill_op = None
+        self.pcp_prefetch_ops = None
         if getattr(impl, "pcp_kv_gather", False):
             self.pcp_write_split_op = impl._build_pcp_write_split_op(self)
             self.pcp_prefill_op = impl._build_pcp_prefill_op(self)
+            if envs.TPU_PCP_MLA_PREFETCH_CHUNKS > 0:
+                self.pcp_prefetch_ops = impl._build_pcp_prefetch_ops(self)
 
         # Post-load work the owning wrapper registered: it holds the q / kv_a
         # projections, but is not itself visited by the loader's attention
