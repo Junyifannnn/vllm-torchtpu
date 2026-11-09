@@ -37,7 +37,7 @@ def _table(experts=8, shards=2, layers=None, draft=None):
 def _fresh(monkeypatch):
     monkeypatch.setattr(expert_placement, "_APPLIED_LAYERS", set())
     monkeypatch.setattr(expert_placement, "_LAYER_MODULES", {})
-    monkeypatch.setattr(expert_placement, "_GROUP", None)
+    monkeypatch.setattr(expert_placement, "_GROUPS", {})
     expert_placement._read_once.cache_clear()
     yield
     expert_placement._read_once.cache_clear()
